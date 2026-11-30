@@ -19,6 +19,10 @@ pub struct Stream<M> {
     raw: raw::Stream<M>,
     // A channel over which updates to the interpolation conf can be sent.
     state_update_tx: mpsc::Sender<StateUpdate>,
+    // Shared diagnostics populated by the laser thread after each fill.
+    diagnostics: Arc<Mutex<FrameDiagnostics>>,
+    // Handle to the requester so we can snapshot diagnostics on demand.
+    requester: Arc<Mutex<Requester>>,
 }
 
 // State associated with the frame stream shared between the handle and laser stream.
@@ -50,6 +54,29 @@ struct Requester {
     last_frame_point: Option<RawPoint>,
     raw_points: Vec<RawPoint>,
     blank_points: Vec<RawPoint>,
+    // Separate buffer for draining old-frame tail points so that a new frame's
+    // render never aliases the same allocation as the outgoing tail.
+    drain_points: Vec<RawPoint>,
+    render_points: Vec<RawPoint>,
+    // Diagnostics: copy of the last drained tail segment and the first rendered
+    // head segment after a frame transition.
+    tail_log: Vec<RawPoint>,
+    head_log: Vec<RawPoint>,
+    buffer_borrow_count: u64,
+    buffer_return_count: u64,
+}
+
+/// Diagnostics collected during frame transitions for debugging flashback issues.
+#[derive(Clone, Debug, Default)]
+pub struct FrameDiagnostics {
+    /// Copy of the last drained tail segment (old frame's committed points).
+    pub tail_log: Vec<RawPoint>,
+    /// Copy of the first rendered head segment (new frame's initial points).
+    pub head_log: Vec<RawPoint>,
+    /// Number of times the drain buffer was borrowed for old-frame tail.
+    pub buffer_borrow_count: u64,
+    /// Number of times the render buffer was allocated for new-frame content.
+    pub buffer_return_count: u64,
 }
 
 // The type of the default function used for the `process_raw` function if none is specified.
@@ -142,6 +169,23 @@ impl<M> Stream<M> {
     pub fn close(self) -> Option<std::thread::Result<Result<(), StreamError>>> {
         let Stream { raw, .. } = self;
         raw.close()
+    }
+
+    /// Snapshot the current frame-transition diagnostics.
+    ///
+    /// Returns copies of the most recent tail segment (old frame), head
+    /// segment (new frame), and buffer borrow/return counters.
+    pub fn diagnostics(&self) -> FrameDiagnostics {
+        if let Ok(guard) = self.requester.lock() {
+            FrameDiagnostics {
+                tail_log: guard.tail_log.clone(),
+                head_log: guard.head_log.clone(),
+                buffer_borrow_count: guard.buffer_borrow_count,
+                buffer_return_count: guard.buffer_return_count,
+            }
+        } else {
+            FrameDiagnostics::default()
+        }
     }
 
     // Simplify sending a `StateUpdate` to the laser thread.
@@ -364,8 +408,18 @@ impl<M, F, R, E> Builder<M, F, R, E> {
             last_frame_point: None,
             raw_points: vec![],
             blank_points: vec![],
+            drain_points: vec![],
+            render_points: vec![],
+            tail_log: vec![],
+            head_log: vec![],
+            buffer_borrow_count: 0,
+            buffer_return_count: 0,
         };
         let requester = Arc::new(Mutex::new(requester));
+        // Clone handles for the Stream to expose diagnostics.
+        let requester_handle = requester.clone();
+        let diagnostics = Arc::new(Mutex::new(FrameDiagnostics::default()));
+        let diagnostics_handle = diagnostics.clone();
 
         // A channel for updating the interpolation config.
         let (state_update_tx, state_update_rx) = mpsc::channel();
@@ -392,6 +446,13 @@ impl<M, F, R, E> Builder<M, F, R, E> {
 
             let mut guard = requester.lock().expect("failed to lock frame requester");
             guard.fill_buffer(model, &render, buffer, &state);
+            // Snapshot diagnostics for Stream access.
+            if let Ok(mut diag) = diagnostics.lock() {
+                diag.tail_log = guard.tail_log.clone();
+                diag.head_log = guard.head_log.clone();
+                diag.buffer_borrow_count = guard.buffer_borrow_count;
+                diag.buffer_return_count = guard.buffer_return_count;
+            }
             process_raw(model, buffer);
         };
 
@@ -407,6 +468,8 @@ impl<M, F, R, E> Builder<M, F, R, E> {
         let stream = Stream {
             raw: raw_stream,
             state_update_tx,
+            diagnostics: diagnostics_handle,
+            requester: requester_handle,
         };
         Ok(stream)
     }
@@ -473,6 +536,11 @@ impl Frame {
 impl Requester {
     // Fill the given buffer by requesting frames from the given user `render` function as
     // required.
+    //
+    // Uses separate drain_points and render_points buffers so that a new frame's render
+    // never aliases the same allocation as the outgoing frame's tail.  This prevents the
+    // old-pattern flashback that occurs when a single raw_points Vec is cleared and
+    // immediately reused for a fresh render while the DAC is still consuming the tail.
     fn fill_buffer<M, F>(&mut self, model: &mut M, render: F, buffer: &mut Buffer, state: &State)
     where
         F: RenderFn<M>,
@@ -491,40 +559,80 @@ impl Requester {
         let point_hz = buffer.point_hz();
         let latency_points = buffer.latency_points();
 
-        // The starting index of the buffer we'll write to.
-        let mut start = 0;
-
-        // If there are still un-read points, use those first.
-        if !self.raw_points.is_empty() {
-            // If the pending range would not fill the buffer, write what we can.
-            if self.raw_points.len() < buffer.len() {
-                start = self.raw_points.len();
-                buffer[..start].copy_from_slice(&self.raw_points);
-                self.raw_points.clear();
-
-            // If we have the exact number of frames as output, write them and return.
-            } else if self.raw_points.len() == buffer.len() {
-                buffer.copy_from_slice(&self.raw_points);
-                self.raw_points.clear();
-                return;
-
-            // If we have too many points, write what we can and leave the rest.
-            } else {
-                let end = buffer.len();
-                buffer.copy_from_slice(&self.raw_points[..end]);
-                self.raw_points.drain(0..end);
+        // ---- Phase 1: drain committed tail from the *previous* frame ----
+        // Use a dedicated drain buffer so the outgoing tail never aliases the
+        // incoming frame's render allocation.
+        if !self.drain_points.is_empty() {
+            let drained = self.drain_tail(buffer);
+            // If the drain filled the entire buffer, we are done.
+            if drained == buffer.len() {
                 return;
             }
+            // Otherwise continue into Phase 2, writing after the drained prefix.
+            let mut start = drained;
+            self.fill_with_new_frames(model, render, buffer, &mut start, state, point_hz, latency_points);
+            return;
         }
 
-        // The number of points to fill for each frame.
+        // Backward compat: if legacy raw_points still holds tail points from
+        // before the split-buffer transition, drain them the same way.
+        if !self.raw_points.is_empty() {
+            // Move legacy raw_points into drain_points for unified handling.
+            self.drain_points.append(&mut self.raw_points);
+            let drained = self.drain_tail(buffer);
+            if drained == buffer.len() {
+                return;
+            }
+            let mut start = drained;
+            self.fill_with_new_frames(model, render, buffer, &mut start, state, point_hz, latency_points);
+            return;
+        }
+
+        // ---- Phase 2: render new frames into an independent buffer ----
+        let mut start = 0;
+        self.fill_with_new_frames(model, render, buffer, &mut start, state, point_hz, latency_points);
+    }
+
+    // Drain committed tail points from drain_points into the output buffer.
+    // Returns the number of points written.
+    // Captures tail-log diagnostics when the tail is fully consumed.
+    fn drain_tail(&mut self, buffer: &mut Buffer) -> usize {
+        self.buffer_borrow_count += 1;
+        let n = std::cmp::min(self.drain_points.len(), buffer.len());
+        buffer[..n].copy_from_slice(&self.drain_points[..n]);
+        self.drain_points.drain(0..n);
+
+        // Capture tail diagnostics on the *last* partial drain of this
+        // segment (i.e. drain_points is now empty).
+        if self.drain_points.is_empty() {
+            self.tail_log.clear();
+            self.tail_log.extend_from_slice(&buffer[..n]);
+        }
+
+        n
+    }
+
+    // Phase 2: render new frames into the dedicated render_points buffer and
+    // copy into the output buffer starting at `start`.
+    fn fill_with_new_frames<M, F>(
+        &mut self,
+        model: &mut M,
+        render: F,
+        buffer: &mut Buffer,
+        start: &mut usize,
+        state: &State,
+        point_hz: u32,
+        latency_points: u32,
+    )
+    where
+        F: RenderFn<M>,
+    {
         let points_per_frame = point_hz / state.frame_hz;
 
-        // If we reached this point, `self.raw_points` is empty so we should fill buffer with
-        // frames until it is full.
+        // Fill buffer with frames until it is full.
         loop {
             // See how many points are left to fill.
-            let num_points_remaining = buffer.len() - start;
+            let num_points_remaining = buffer.len() - *start;
 
             // Determine how many points to fill this pass.
             let num_points_to_fill = std::cmp::min(points_per_frame as usize, num_points_remaining);
@@ -538,6 +646,10 @@ impl Requester {
             };
             render(model, &mut frame);
 
+            // Always render into the independent render_points buffer.
+            self.render_points.clear();
+            self.buffer_return_count += 1;
+
             if state.enable_optimisations {
                 // If we were given no points, the user must be expecting an empty frame.
                 if frame.points.is_empty() {
@@ -545,7 +657,7 @@ impl Requester {
                         .last_frame_point
                         .map(|p| p.blanked())
                         .unwrap_or_else(RawPoint::centered_blank);
-                    self.raw_points
+                    self.render_points
                         .extend((0..points_per_frame).map(|_| blank_point));
 
                 // Otherwise, we'll optimise and interpolate the given points.
@@ -604,8 +716,8 @@ impl Requester {
                         interpolated.extend((0..target_points).map(|_| blank_point));
                     }
 
-                    self.raw_points.append(&mut self.blank_points);
-                    self.raw_points.extend(interpolated);
+                    self.render_points.append(&mut self.blank_points);
+                    self.render_points.extend(interpolated);
                 }
 
             // Otherwise if optimisations are disabled, blank and then insert the points directly.
@@ -627,18 +739,24 @@ impl Requester {
                     .iter()
                     .flat_map(|pt| Some(pt.to_raw()).into_iter().chain(pt.to_raw_weighted()));
 
-                self.raw_points.append(&mut self.blank_points);
-                self.raw_points.extend(frame_points);
+                self.render_points.append(&mut self.blank_points);
+                self.render_points.extend(frame_points);
             }
 
             // Update the last frame point.
-            self.last_frame_point = self.raw_points.last().copied();
+            self.last_frame_point = self.render_points.last().copied();
 
-            // Write the points to buffer.
-            let end = start + std::cmp::min(num_points_to_fill, self.raw_points.len());
-            let range = start..end;
-            buffer[range.clone()].copy_from_slice(&self.raw_points[..range.len()]);
-            self.raw_points.drain(..range.len());
+            // Capture head diagnostics on the first rendered frame after a
+            // transition (head_log is empty before the first render).
+            if self.head_log.is_empty() {
+                self.head_log.extend_from_slice(&self.render_points);
+            }
+
+            // Write from render_points into the output buffer.
+            let n = std::cmp::min(num_points_to_fill, self.render_points.len());
+            let end = *start + n;
+            buffer[*start..end].copy_from_slice(&self.render_points[..n]);
+            self.render_points.drain(0..n);
 
             // If this output filled the buffer, break.
             if end == buffer.len() {
@@ -646,7 +764,14 @@ impl Requester {
             }
 
             // Continue looping through the next frames.
-            start = end;
+            *start = end;
+
+            // If render_points still has points, move them to drain_points
+            // for the next fill_buffer call — these are the "tail" that
+            // must complete before the next frame switch.
+            if !self.render_points.is_empty() {
+                self.drain_points.append(&mut self.render_points);
+            }
         }
     }
 }
