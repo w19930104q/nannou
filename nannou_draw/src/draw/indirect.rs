@@ -159,13 +159,13 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMeshIndirect {
         SRes<RenderAssets<GpuShaderBuffer>>,
     );
     type ViewQuery = ();
-    type ItemQuery = Read<ShaderBufferHandle>;
+    type ItemQuery = (Read<ViewVisibility>, Read<ShaderBufferHandle>);
 
     #[inline]
     fn render<'w>(
         item: &P,
         _view: (),
-        indirect_buffer: Option<&'w ShaderBufferHandle>,
+        query_item: Option<(&'w ViewVisibility, &'w ShaderBufferHandle)>,
         (meshes, render_mesh_instances, mesh_allocator, ssbos): SystemParamItem<
             'w,
             '_,
@@ -175,14 +175,20 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMeshIndirect {
     ) -> RenderCommandResult {
         let mesh_allocator = mesh_allocator.into_inner();
 
+        let (view_visibility, indirect_buffer) = match query_item {
+            Some((vv, buf)) => (vv, buf),
+            None => return RenderCommandResult::Skip,
+        };
+
+        if !view_visibility.get() {
+            return RenderCommandResult::Skip;
+        }
+
         let Some(mesh_instance) = render_mesh_instances.render_mesh_queue_data(item.main_entity())
         else {
             return RenderCommandResult::Skip;
         };
         let Some(gpu_mesh) = meshes.into_inner().get(mesh_instance.mesh_asset_id()) else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(indirect_buffer) = indirect_buffer else {
             return RenderCommandResult::Skip;
         };
         let Some(indirect_buffer) = ssbos.into_inner().get(&indirect_buffer.0) else {

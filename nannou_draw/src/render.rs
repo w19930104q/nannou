@@ -156,10 +156,8 @@ impl Plugin for NannouRenderPlugin {
             ExtractComponentPlugin::<ShaderBufferHandle>::default(),
             NannouShaderModelPlugin::<DefaultNannouShaderModel>::default(),
         ))
+        .init_resource::<PreviousFrameEntities>()
         .init_resource::<TextModelKeepalive>()
-        // Both are skipped while `DrawFrozen` is set so the last frame's meshes are
-        // neither despawned (`clear_previous_frame`) nor rebuilt (`update_draw_mesh`),
-        // leaving them - and the camera clear color - in place for the render graph.
         .add_systems(First, clear_previous_frame.run_if(crate::draw_active))
         // `update_draw_mesh` (re)spawns the draw meshes each frame, so it must run
         // before Bevy computes visibility - otherwise the freshly spawned meshes
@@ -934,6 +932,13 @@ pub struct NannouMeshCamera(pub Entity);
 #[derive(Component, ExtractComponent, Clone)]
 pub struct NannouTransient;
 
+/// Holds entities from the previous frame that should be despawned after
+/// a one-frame delay. This prevents GPU buffer regions from being reused
+/// before the GPU has finished rendering the previous frame, which could
+/// cause stale vertex data to appear.
+#[derive(Resource, Default)]
+struct PreviousFrameEntities(Vec<Entity>);
+
 /// Keeps the shader models created for text quad batches alive for the frame they
 /// are drawn in; dropping the handles the following frame lets the assets clean up.
 #[derive(Resource, Default)]
@@ -943,10 +948,23 @@ fn clear_previous_frame(
     mut commands: Commands,
     meshes_q: Query<Entity, With<NannouTransient>>,
     mut text_model_keepalive: ResMut<TextModelKeepalive>,
+    mut prev: ResMut<PreviousFrameEntities>,
 ) {
     text_model_keepalive.0.clear();
-    for entity in meshes_q.iter() {
+
+    // Despawn entities that were hidden during the previous frame.  Their
+    // GPU buffer regions have now been unused for a full frame and can be
+    // safely returned to the allocator.
+    for entity in prev.0.drain(..) {
         commands.entity(entity).despawn();
+    }
+
+    // Hide the current frame's draw entities so they are not rendered
+    // in the next frame, but keep them alive for one extra frame so
+    // their GPU buffer regions are not recycled while still in flight.
+    for entity in meshes_q.iter() {
+        commands.entity(entity).insert(Visibility::Hidden);
+        prev.0.push(entity);
     }
 }
 

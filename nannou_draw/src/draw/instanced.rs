@@ -160,26 +160,32 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMeshInstanced {
         SRes<MeshAllocator>,
     );
     type ViewQuery = ();
-    type ItemQuery = Read<InstanceRange>;
+    type ItemQuery = (Read<ViewVisibility>, Read<InstanceRange>);
 
     #[inline]
     fn render<'w>(
         item: &P,
         _view: (),
-        instance_range: Option<&'w InstanceRange>,
+        query_item: Option<(&'w ViewVisibility, &'w InstanceRange)>,
         (meshes, render_mesh_instances, mesh_allocator): SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let mesh_allocator = mesh_allocator.into_inner();
+
+        let (view_visibility, instance_range) = match query_item {
+            Some((vv, ir)) => (vv, ir),
+            None => return RenderCommandResult::Skip,
+        };
+
+        if !view_visibility.get() {
+            return RenderCommandResult::Skip;
+        }
 
         let Some(mesh_instance) = render_mesh_instances.render_mesh_queue_data(item.main_entity())
         else {
             return RenderCommandResult::Skip;
         };
         let Some(gpu_mesh) = meshes.into_inner().get(mesh_instance.mesh_asset_id()) else {
-            return RenderCommandResult::Skip;
-        };
-        let Some(instance_range) = instance_range else {
             return RenderCommandResult::Skip;
         };
         let Some(vertex_buffer_slice) =
