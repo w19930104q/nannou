@@ -7,7 +7,6 @@
 
 use bevy::prelude::*;
 use lyon::tessellation::{FillVertex, GeometryBuilderError, StrokeVertex, VertexId};
-// use lyon::tessellation::{FillVertex, GeometryBuilderError, StrokeVertex, VertexId};
 use lyon::tessellation::geometry_builder::{
     FillGeometryBuilder, GeometryBuilder, StrokeGeometryBuilder,
 };
@@ -23,6 +22,8 @@ pub struct MeshBuilder<'a, A> {
     begin_index_count: u32,
     /// Transform matrix that also integrates position and orientation here.
     transform: Mat4,
+    /// Whether to flip triangle winding, based on the determinant of `transform`.
+    flip_winding: bool,
     /// The way in which vertex attributes should be sourced.
     attributes: A,
 }
@@ -33,11 +34,13 @@ pub struct Vertex;
 impl<'a, A> MeshBuilder<'a, A> {
     /// Begin extending the mesh.
     fn new(mesh: &'a mut Mesh, transform: Mat4, attributes: A) -> Self {
+        let flip_winding = transform.determinant() < 0.0;
         MeshBuilder {
             mesh,
             begin_vertex_count: 0,
             begin_index_count: 0,
             transform,
+            flip_winding,
             attributes,
         }
     }
@@ -64,10 +67,19 @@ impl<'a, A> GeometryBuilder for MeshBuilder<'a, A> {
     }
 
     fn add_triangle(&mut self, a: VertexId, b: VertexId, c: VertexId) {
-        // Wind the indices in the opposite order to ensure the normals are facing outwards.
-        self.mesh.push_index(c.to_usize() as u32);
-        self.mesh.push_index(b.to_usize() as u32);
-        self.mesh.push_index(a.to_usize() as u32);
+        if self.flip_winding {
+            // Transform with negative determinant flips orientation;
+            // reverse winding to keep normals facing outwards.
+            self.mesh.push_index(c.to_usize() as u32);
+            self.mesh.push_index(b.to_usize() as u32);
+            self.mesh.push_index(a.to_usize() as u32);
+        } else {
+            // Preserve tessellator winding so that multi-sub-path holes
+            // retain their correct orientation and do not fill in.
+            self.mesh.push_index(a.to_usize() as u32);
+            self.mesh.push_index(b.to_usize() as u32);
+            self.mesh.push_index(c.to_usize() as u32);
+        }
     }
 
     fn abort_geometry(&mut self) {
