@@ -677,6 +677,7 @@ fn update_draw_mesh(
     draw_q: Query<&Draw>,
     mut cameras_q: Query<(Entity, &mut Camera, &RenderTarget, &RenderLayers), With<NannouCamera>>,
     windows: Query<(&Window, Has<PrimaryWindow>)>,
+    window_snapshot: Res<crate::WindowSizeSnapshot>,
     mut meshes: ResMut<Assets<Mesh>>,
     text_cx: Res<crate::text::font::SharedTextCx>,
     mut font_atlas_set: ResMut<bevy::text::FontAtlasSet>,
@@ -714,6 +715,7 @@ fn update_draw_mesh(
 
         // The window we are rendering to.
         let (window, _) = windows.get(draw.window).unwrap();
+        let snap_size = window_snapshot.get(draw.window);
         let mut fill_tessellator = FillTessellator::new();
         let mut stroke_tessellator = StrokeTessellator::new();
 
@@ -739,7 +741,7 @@ fn update_draw_mesh(
                         &intermediary_state.text_buffer,
                         &draw_state.theme,
                         &curr_ctx.transform,
-                        Vec2::new(window.width(), window.height()),
+                        snap_size,
                         window.scale_factor(),
                         &text_cx,
                         &mut font_atlas_set,
@@ -795,7 +797,7 @@ fn update_draw_mesh(
                         transform: &curr_ctx.transform,
                         fill_tessellator: &mut fill_tessellator,
                         stroke_tessellator: &mut stroke_tessellator,
-                        output_attachment_size: Vec2::new(window.width(), window.height()),
+                        output_attachment_size: snap_size,
                         output_attachment_scale_factor: window.scale_factor(),
                     };
 
@@ -837,7 +839,7 @@ fn update_draw_mesh(
                         transform: &curr_ctx.transform,
                         fill_tessellator: &mut fill_tessellator,
                         stroke_tessellator: &mut stroke_tessellator,
-                        output_attachment_size: Vec2::new(window.width(), window.height()),
+                        output_attachment_size: snap_size,
                         output_attachment_scale_factor: window.scale_factor(),
                     };
 
@@ -876,7 +878,7 @@ fn update_draw_mesh(
                         transform: &curr_ctx.transform,
                         fill_tessellator: &mut fill_tessellator,
                         stroke_tessellator: &mut stroke_tessellator,
-                        output_attachment_size: Vec2::new(window.width(), window.height()),
+                        output_attachment_size: snap_size,
                         output_attachment_scale_factor: window.scale_factor(),
                     };
 

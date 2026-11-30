@@ -16,6 +16,7 @@ use crate::render::NannouRenderPlugin;
 use bevy::prelude::*;
 use draw::Draw;
 use text::font::SharedTextCx;
+use bevy::utils::HashMap;
 
 pub mod color;
 pub mod draw;
@@ -36,6 +37,25 @@ impl Plugin for NannouDrawPlugin {
             // `spawn_draw` stays ungated so newly created windows always get a `Draw`;
             // `reset_draw` is skipped while frozen so the recorded scene is retained.
             .add_systems(First, (spawn_draw, reset_draw.run_if(draw_active)).chain());
+    }
+}
+
+/// Per-frame snapshot of each window's logical size, committed once before
+/// `update`/`view` so that the model, draw pipeline and camera all observe
+/// the same size within a single frame.  Updated at the start of `Update`
+/// (after `bevy_winit` has applied any new `Window` sizes in `PreUpdate`) and read by both
+/// `app.window_rect()` in the main world and `update_draw_mesh` in the
+/// render-prepare phase.
+#[derive(Resource, Default, Clone)]
+pub struct WindowSizeSnapshot {
+    /// Map from window `Entity` to `(width, height)` in logical points.
+    pub sizes: HashMap<Entity, Vec2>,
+}
+
+impl WindowSizeSnapshot {
+    /// Look up the logical size for `window`, falling back to `(0.0, 0.0)`.
+    pub fn get(&self, window: Entity) -> Vec2 {
+        self.sizes.get(&window).copied().unwrap_or(Vec2::ZERO)
     }
 }
 

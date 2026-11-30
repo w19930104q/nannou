@@ -55,6 +55,7 @@ pub struct NannouPlugin;
 
 impl Plugin for NannouPlugin {
     fn build(&self, app: &mut BevyApp) {
+        app.init_resource::<nannou_draw::WindowSizeSnapshot>();
         app.add_plugins(nannou_draw::NannouDrawPlugin);
         // Keep each default window camera's orthographic z range sized to its window.
         app.add_systems(

@@ -53,6 +53,7 @@ use bevy::{
 use nannou_core::geom;
 use nannou_draw::draw::Draw;
 use nannou_draw::text::font::SharedTextCx;
+use nannou_draw::WindowSizeSnapshot;
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -95,6 +96,9 @@ pub struct App<'w, 's> {
     asset_server: Res<'w, AssetServer>,
     images: Res<'w, Assets<Image>>,
     text_cx: Res<'w, SharedTextCx>,
+    // Snapshotted per-frame window sizes, committed before `update`/`view`.
+    // Initialised by both `NannouPlugin` and the classic `app`/`sketch` builders.
+    window_size_snapshot: Option<Res<'w, WindowSizeSnapshot>>,
     // The render device and queue, available in the main world for wgpu interop. Optional so `App`
     // still resolves under a minimal plugin set without a renderer.
     render_device: Option<Res<'w, RenderDevice>>,
@@ -247,7 +251,14 @@ impl<'w, 's> App<'w, 's> {
     ///
     /// **Panics** if there are no windows open.
     pub fn window_rect(&self) -> geom::Rect<f32> {
-        self.with_window(self.window_id(), |window| {
+        let window_id = self.window_id();
+        if let Some(snapshot) = &self.window_size_snapshot {
+            let size = snapshot.get(window_id);
+            if size != Vec2::ZERO {
+                return geom::Rect::from_w_h(size.x, size.y);
+            }
+        }
+        self.with_window(window_id, |window| {
             geom::Rect::from_w_h(window.width(), window.height())
         })
         .expect("focused window entity is not a window")

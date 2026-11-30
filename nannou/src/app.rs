@@ -49,7 +49,7 @@ use crate::{
     window::WindowUserFunctions,
 };
 use find_folder;
-use std::{any::Any, hash::Hash, path::PathBuf, time::Duration};
+use std::{any::Any, collections::HashMap, hash::Hash, path::PathBuf, time::Duration};
 
 /// The user function type for initialising their model.
 pub type ModelFn<Model> = fn(&App<'_, '_>) -> Model;
@@ -509,6 +509,7 @@ where
     pub fn run(mut self) {
         self.ensure_initialized();
         self.app
+            .init_resource::<nannou_draw::WindowSizeSnapshot>()
             .insert_resource(self.config.clone())
             .insert_resource(ModelFnRes(self.model))
             .insert_resource(EventFnRes(self.event))
@@ -520,6 +521,8 @@ where
             .add_systems(
                 Update,
                 (
+                    snapshot_window_sizes,
+                    window_resized_events::<M>,
                     update::<M>,
                     events::<M, E>,
                     key_events::<M>,
@@ -530,7 +533,6 @@ where
                     cursor_left_events::<M>,
                     mouse_wheel_events::<M>,
                     window_moved_events::<M>,
-                    window_resized_events::<M>,
                     touch_events::<M>,
                     file_drop_events::<M>,
                     window_focus_events::<M>,
@@ -738,6 +740,22 @@ where
 
     fn set(&mut self, value: Box<dyn Reflect>) -> Result<(), Box<dyn Reflect>> {
         self.0.set(value)
+    }
+}
+
+/// Capture per-window logical sizes into [`nannou_draw::WindowSizeSnapshot`] once per
+/// frame, after `bevy_winit` has applied any new `Window` dimensions in `PreUpdate` but
+/// before `update`/`view` consume them, so that model, draw pipeline and camera all
+/// observe the same committed size within a single frame.
+fn snapshot_window_sizes(
+    windows: Query<(Entity, &bevy::window::Window)>,
+    mut snapshot: ResMut<nannou_draw::WindowSizeSnapshot>,
+) {
+    snapshot.sizes.clear();
+    for (entity, window) in windows.iter() {
+        snapshot
+            .sizes
+            .insert(entity, Vec2::new(window.width(), window.height()));
     }
 }
 
@@ -1050,14 +1068,37 @@ window_event_driver!(cursor_entered_events, CursorEntered, mouse_entered);
 window_event_driver!(cursor_left_events, CursorLeft, mouse_exited);
 window_event_driver!(mouse_wheel_events, MouseWheel, mouse_wheel, |evt| *evt);
 window_event_driver!(window_moved_events, WindowMoved, moved, |evt| evt.position);
-window_event_driver!(window_resized_events, WindowResized, resized, |evt| {
-    Vec2::new(evt.width, evt.height)
-});
 window_event_driver!(touch_events, TouchInput, touch, |app, evt| {
     let mut evt = *evt;
     evt.position = app.screen_to_points(evt.window, evt.position);
     evt
 });
+
+/// Coalesced window-resize handler: only the *last* `WindowResized` event per window
+/// fires the user callback, so rapid drag-resize sequences commit a single stable size
+/// rather than triggering the callback for every transient intermediate size.
+#[allow(clippy::type_complexity)]
+fn window_resized_events<M>(
+    app: App,
+    mut events: MessageReader<WindowResized>,
+    user_fns: Query<&WindowUserFunctions<M>>,
+    mut model: ResMut<ModelHolder<M>>,
+) where
+    M: 'static + Send + Sync,
+{
+    let mut last: HashMap<Entity, Vec2> = HashMap::new();
+    for evt in events.read() {
+        last.insert(evt.window, Vec2::new(evt.width, evt.height));
+    }
+    for (window, size) in last {
+        if let Ok(user_fns) = user_fns.get(window) {
+            if let Some(f) = user_fns.resized {
+                app.set_current_view(Some(window));
+                f(&app, &mut model, size);
+            }
+        }
+    }
+}
 
 #[allow(clippy::type_complexity)]
 fn file_drop_events<M>(
